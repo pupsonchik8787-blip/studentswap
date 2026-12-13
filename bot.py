@@ -236,3 +236,265 @@ async def show_feed(callback: CallbackQuery):
     res = query.order("created_at", desc=True).range(offset, offset + 4).execute()
 
     if not res.data:
+        await callback.message.answer("В этом разделе пока нет активных объявлений.")
+        await callback.answer()
+        return
+
+    for item in res.data:
+        await send_item_card(callback.message, item, callback.from_user.id)
+
+    if len(res.data) == 5:
+        next_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➡️ Показать еще", callback_data=f"feed:{cat_idx}:{deal}:{offset + 5}")]
+        ])
+        await callback.message.answer("Показать следующие объявления?", reply_markup=next_kb)
+    await callback.answer()
+
+async def send_item_card(target_msg: Message, item: dict, viewer_id: int):
+    deal_label = "🎁 Отдам бесплатно" if item["deal_type"] == "free" else f"🔄 Обменяю на: {item.get('wanted_item') or 'любые варианты'}"
+    caption = (
+        f"**{item['title']}**\n"
+        f"Категория: {item['category']}\n"
+        f"{deal_label}\n\n"
+        f"{item.get('description') or ''}"
+    )
+    buttons = []
+    if item["owner_id"] != viewer_id:
+        buttons.append([InlineKeyboardButton(text="🙋‍♂️ Хочу забрать / обменять", callback_data=f"offer:{item['id']}")])
+        buttons.append([InlineKeyboardButton(text="⚠️ Пожаловаться", callback_data=f"report:{item['id']}")])
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+
+    if item.get("photo_file_id"):
+        await target_msg.answer_photo(item["photo_file_id"], caption=caption, reply_markup=kb, parse_mode="Markdown")
+    elif item.get("photo_url"):
+        await target_msg.answer_photo(item["photo_url"], caption=caption, reply_markup=kb, parse_mode="Markdown")
+    else:
+        await target_msg.answer(caption, reply_markup=kb, parse_mode="Markdown")
+
+@router.callback_query(F.data.startswith("offer:"))
+async def start_offer(callback: CallbackQuery, state: FSMContext):
+    item_id = callback.data.split(":")[1]
+    await state.set_state(OfferState.text)
+    await state.update_data(item_id=item_id)
+    await callback.message.answer("✉️ Напиши сообщение владельцу (что предлагаешь взамен или когда готов забрать):")
+    await callback.answer()
+
+@router.message(OfferState.text, F.text)
+async def submit_offer(message: Message, state: FSMContext):
+    data = await state.get_data()
+    item_id = data["item_id"]
+    await state.clear()
+
+    item_res = supabase.table("items").select("*").eq("id", item_id).execute()
+    if not item_res.data or item_res.data[0]["status"] != "active":
+        await message.answer("Это объявление уже закрыто.")
+        return
+    item = item_res.data[0]
+
+    offer_res = supabase.table("offers").insert({
+        "item_id": item_id,
+        "sender_id": message.from_user.id,
+        "offer_text": message.text.strip(),
+        "status": "pending",
+    }).execute()
+    offer_id = offer_res.data[0]["id"]
+
+    await message.answer("✅ Твое предложение отправлено владельцу! Ты получишь уведомление, когда он ответит.", reply_markup=main_menu())
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Принять", callback_data=f"ans_offer:accepted:{offer_id}"),
+            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"ans_offer:rejected:{offer_id}"),
+        ]
+    ])
+    sender_name = message.from_user.full_name or "Студент"
+    notify_text = (
+        f"🔔 **Новое предложение по твоей вещи «{item['title']}»!**\n\n"
+        f"От: {sender_name}\n"
+        f"Сообщение: {message.text.strip()}"
+    )
+    try:
+        await bot.send_message(item["owner_id"], notify_text, reply_markup=kb, parse_mode="Markdown")
+    except Exception:
+        pass
+
+@router.callback_query(F.data.startswith("ans_offer:"))
+async def handle_offer_decision(callback: CallbackQuery):
+    _, decision, offer_id = callback.data.split(":")
+    offer_res = supabase.table("offers").select("*").eq("id", offer_id).execute()
+    if not offer_res.data:
+        await callback.answer("Предложение не найдено.")
+        return
+    offer = offer_res.data[0]
+    supabase.table("offers").update({"status": decision}).eq("id", offer_id).execute()
+
+    item = supabase.table("items").select("*").eq("id", offer["item_id"]).execute().data[0]
+    owner = supabase.table("users").select("*").eq("id", item["owner_id"]).execute().data[0]
+    sender = supabase.table("users").select("*").eq("id", offer["sender_id"]).execute().data[0]
+
+    if decision == "accepted":
+        sender_contact = f"@{sender['username']}" if sender.get("username") else f"tg://user?id={sender['id']}"
+        owner_contact = f"@{owner['username']}" if owner.get("username") else f"tg://user?id={owner['id']}"
+        await callback.message.edit_text(
+            f"✅ Ты принял(а) предложение по вещи **«{item['title']}»**!\n"
+            f"Напиши студенту для встречи: {sender_contact}\n\n"
+            f"Когда передашь вещь, не забудь отметить её как отданную в разделе «📦 Мои объявления».",
+            parse_mode="Markdown",
+        )
+        try:
+            await bot.send_message(
+                sender["id"],
+                f"🎉 Твое предложение по вещи **«{item['title']}»** принято!\n"
+                f"Свяжись с владельцем в Telegram: {owner_contact}",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+    else:
+        await callback.message.edit_text(f"❌ Предложение по вещи **«{item['title']}»** отклонено.", parse_mode="Markdown")
+        try:
+            await bot.send_message(sender["id"], f"😔 К сожалению, владелец отклонил предложение по вещи **«{item['title']}»**.", parse_mode="Markdown")
+        except Exception:
+            pass
+    await callback.answer()
+
+@router.message(Command("myitems"))
+@router.message(F.text == "📦 Мои объявления")
+async def my_items(message: Message):
+    res = supabase.table("items").select("*").eq("owner_id", message.from_user.id).order("created_at", desc=True).execute()
+    if not res.data:
+        await message.answer("У тебя пока нет размещенных объявлений.")
+        return
+    for item in res.data:
+        status_map = {"active": "🟢 Активно", "completed": "✅ Отдано / Обменяно", "deleted": "🗑 Удалено"}
+        text = f"**{item['title']}** — {status_map.get(item['status'], item['status'])}"
+        buttons = []
+        if item["status"] == "active":
+            buttons.append([InlineKeyboardButton(text="✅ Отметить как отданное/обменянное", callback_data=f"done_item:{item['id']}")])
+            buttons.append([InlineKeyboardButton(text="🗑 Удалить", callback_data=f"del_item:{item['id']}")])
+        kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+        await message.answer(text, reply_markup=kb, parse_mode="Markdown")
+
+@router.callback_query(F.data.startswith("done_item:"))
+async def mark_item_done(callback: CallbackQuery):
+    item_id = callback.data.split(":")[1]
+    supabase.table("items").update({"status": "completed"}).eq("id", item_id).eq("owner_id", callback.from_user.id).execute()
+    await callback.message.edit_text("✅ Отлично! Вещь отмечена как отданная/обменянная и скрыта из поиска.")
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("del_item:"))
+async def mark_item_deleted(callback: CallbackQuery):
+    item_id = callback.data.split(":")[1]
+    supabase.table("items").update({"status": "deleted"}).eq("id", item_id).eq("owner_id", callback.from_user.id).execute()
+    await callback.message.edit_text("🗑 Объявление удалено.")
+    await callback.answer()
+
+@router.message(F.text == "💌 Мои предложения")
+async def my_offers(message: Message):
+    res = supabase.table("offers").select("*, items(title)").eq("sender_id", message.from_user.id).order("created_at", desc=True).limit(15).execute()
+    if not res.data:
+        await message.answer("Ты пока не отправлял(а) предложений по вещам.")
+        return
+    status_map = {"pending": "⏳ Ожидает ответа", "accepted": "✅ Принято", "rejected": "❌ Отклонено"}
+    lines = ["**Твои последние предложения:**\n"]
+    for off in res.data:
+        title = off["items"]["title"] if off.get("items") else "Вещь"
+        lines.append(f"• **{title}**: {status_map.get(off['status'], off['status'])}\n  *{off['offer_text']}*")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+@router.callback_query(F.data.startswith("report:"))
+async def start_report(callback: CallbackQuery, state: FSMContext):
+    item_id = callback.data.split(":")[1]
+    await state.set_state(ReportState.reason)
+    await state.update_data(item_id=item_id)
+    await callback.message.answer("⚠️ Опиши причину жалобы на это объявление:")
+    await callback.answer()
+
+@router.message(ReportState.reason, F.text)
+async def submit_report(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    supabase.table("reports").insert({
+        "item_id": data["item_id"],
+        "reporter_id": message.from_user.id,
+        "reason": message.text.strip(),
+    }).execute()
+    await message.answer("✅ Жалоба отправлена модератору. Спасибо!", reply_markup=main_menu())
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID, "🚨 Поступила новая жалоба! Открой /admin для проверки.")
+        except Exception:
+            pass
+
+@router.message(Command("admin"))
+async def admin_panel(message: Message):
+    if ADMIN_ID and message.from_user.id != ADMIN_ID:
+        return
+    users_count = len(supabase.table("users").select("id").execute().data)
+    active_items = len(supabase.table("items").select("id").eq("status", "active").execute().data)
+    completed_items = len(supabase.table("items").select("id").eq("status", "completed").execute().data)
+    open_reports = supabase.table("reports").select("*, items(id, title, owner_id)").eq("status", "open").execute().data
+
+    text = (
+        f"🛡 **Админ-панель StudentSwap**\n\n"
+        f"👥 Пользователей: {users_count}\n"
+        f"🟢 Активных объявлений: {active_items}\n"
+        f"✅ Успешных обменов/отдач: {completed_items}\n"
+        f"🚨 Открытых жалоб: {len(open_reports)}"
+        )
+    await message.answer(text, parse_mode="Markdown")
+
+    for rep in open_reports[:5]:
+        item = rep.get("items") or {}
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Удалить объявление", callback_data=f"adm_del:{rep['id']}:{item.get('id')}")],
+            [InlineKeyboardButton(text="⛔ Заблокировать автора", callback_data=f"adm_ban:{rep['id']}:{item.get('owner_id')}:{item.get('id')}")],
+            [InlineKeyboardButton(text="👌 Закрыть жалобу", callback_data=f"adm_ok:{rep['id']}")],
+        ])
+        await message.answer(
+            f"🚨 Жалоба на вещь: **{item.get('title', 'Неизвестно')}**\nПричина: {rep['reason']}",
+            reply_markup=kb,
+            parse_mode="Markdown",
+        )
+
+@router.callback_query(F.data.startswith("adm_del:"))
+async def adm_delete_item(callback: CallbackQuery):
+    _, rep_id, item_id = callback.data.split(":")
+    supabase.table("items").update({"status": "deleted"}).eq("id", item_id).execute()
+    supabase.table("reports").update({"status": "resolved"}).eq("id", rep_id).execute()
+    await callback.message.edit_text("🗑 Объявление удалено, жалоба закрыта.")
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("adm_ban:"))
+async def adm_ban_user(callback: CallbackQuery):
+    _, rep_id, owner_id, item_id = callback.data.split(":")
+    supabase.table("users").update({"is_banned": True}).eq("id", int(owner_id)).execute()
+    supabase.table("items").update({"status": "deleted"}).eq("id", item_id).execute()
+    supabase.table("reports").update({"status": "resolved"}).eq("id", rep_id).execute()
+    await callback.message.edit_text("⛔ Пользователь заблокирован, объявление удалено.")
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("adm_ok:"))
+async def adm_dismiss(callback: CallbackQuery):
+    rep_id = callback.data.split(":")[1]
+    supabase.table("reports").update({"status": "dismissed"}).eq("id", rep_id).execute()
+    await callback.message.edit_text("👌 Жалоба отклонена и закрыта.")
+    await callback.answer()
+
+async def healthcheck(request):
+    return web.Response(text="StudentSwap Bot is running!")
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/", healthcheck)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
